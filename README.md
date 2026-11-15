@@ -1,0 +1,111 @@
+# Meltype for Arch Linux (meltype-bin)
+
+Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリース（Debian/Ubuntu 向け `.deb`）を、Arch Linux 環境向けに Arch パッケージ（`meltype-bin`）としてビルドし、`pacman` で安全に導入・更新するためのスクリプト群です。
+
+---
+
+## 目的・背景
+
+* **公式リリースの制限**: Meltype の公式バイナリは Debian 形式（`meltype_x.y.z_amd64.deb`）のみ提供されています。
+* **pacman 管理の重要性**: 手動で `/usr/local` 等にファイルを展開・コピーすると、アンインストールや依存関係の管理、バージョン更新時のクリーンアップが困難になります。
+* **解決策**: Debian パッケージを展開し、Debian 固有のライブラリパス（`/usr/lib/x86_64-linux-gnu`）を Arch 標準（`/usr/lib`）へ再配置した上で、Arch Linux 標準の `PKGBUILD` 経由でパッケージングして導入します。
+
+---
+
+## ファイル構成
+
+| ファイル | 役割 |
+| :--- | :--- |
+| `install-meltype.fish` | 最新バージョンの確認・ダウンロード・ビルド・インストール・残骸掃除・Fcitx5 反映までを全自動で行う Fish スクリプト |
+| `PKGBUILD` | 手動ビルドや AUR 向け、または参考用の PKGBUILD テンプレート |
+| `README.md` | 本ドキュメント |
+
+---
+
+## 使い方
+
+### 1. 通常のインストール / アップデート
+最新バージョンを GitHub Releases API から自動取得し、未インストールまたは新しいバージョンが存在する場合のみ更新します。
+
+```fish
+./install-meltype.fish
+```
+
+### 2. 特定バージョンの指定インストール
+特定のバージョン（例: `1.6.0`）を指定して導入したい場合：
+
+```fish
+./install-meltype.fish 1.6.0
+```
+
+### 3. 強制再インストール / ダウングレード
+すでに同じバージョンがインストールされている場合でも、強制的に再ビルド・上書きインストールする場合や、古いバージョンへダウングレードしたい場合は `-f` または `--force` を指定します。
+
+```fish
+# 最新版を強制再インストール
+./install-meltype.fish --force
+
+# 特定バージョンを強制指定
+./install-meltype.fish -f 1.5.0
+```
+
+---
+
+## `install-meltype.fish` の実行フロー
+
+スクリプトは以下の順序で安全に処理を行います。
+
+```mermaid
+flowchart TD
+    A[引数パース\n--force やバージョン指定] --> B[現在インストール済みの\nバージョン確認 pacman -Q]
+    B --> C[導入対象バージョンの確定\n指定値 or GitHub API 最新取得]
+    C --> D{vercmp による比較}
+    D -- 同一 & force なし --> E[最新のため終了]
+    D -- インストール済みの方が新しい & force なし --> F[ダウングレード警告で終了]
+    D -- 更新対象 or force あり --> G[一時作業ディレクトリ作成 /tmp]
+    G --> H[前提パッケージの確認\ngtk4 python-gobject fcitx5 curl]
+    H --> I[GitHub から .deb をダウンロード]
+    I --> J[PKGBUILD の動的生成]
+    J --> K[makepkg -sf によるパッケージビルド]
+    K --> L[pacman -U による上書きインストール]
+    L --> M[旧式手動インストールの残骸をクリーンアップ]
+    M --> N[設定の安全な再読込 & 再ログイン案内を表示]
+    N --> O[完了]
+```
+
+---
+
+## 技術的なポイント・仕様メモ
+
+### 1. Debian から Arch へのパス再配置
+Debian パッケージ内のライブラリは `/usr/lib/x86_64-linux-gnu` に配置されています。
+`PKGBUILD` の `package()` 関数内でこれを Arch 標準の `/usr/lib` に移動しています。
+
+```bash
+package() {
+    bsdtar -xf data.tar.* -C "${pkgdir}/"
+    if [ -d "${pkgdir}/usr/lib/x86_64-linux-gnu" ]; then
+        mkdir -p "${pkgdir}/usr/lib"
+        cp -a "${pkgdir}/usr/lib/x86_64-linux-gnu/." "${pkgdir}/usr/lib/"
+        rm -rf "${pkgdir}/usr/lib/x86_64-linux-gnu"
+    fi
+}
+```
+
+### 2. Fish シェル環境での安全性
+* **`command ls -1` の使用**: ユーザー環境で `ls` が `eza` 等（詳細表示オプション付き）にエイリアスされている場合でも、純粋なファイルパスのみを取得できるようにしています。
+* **ワイルドカード未マッチ対策**: Fish ではマッチするファイルが存在しないワイルドカード（`*`）を展開するとエラー（`No matches for wildcard`）で中断するため、残骸クリーンアップは `sudo sh -c 'rm -rf ...'` や `find` を通じて安全に実行しています。
+
+### 3. Wayland 環境における更新反映（ログアウト・再ログイン）
+* **Wayland（KWin）の入力プロトコル仕様**: Wayland セッション中、Fcitx5 はウィンドウマネージャ（KWin 等）と直接専用プロトコルで結合しています。スクリプト等から強制的に Fcitx5 プロセスを終了・再起動すると、Wayland 接続の再取得に失敗して XWayland にフォールバックし、Wayland ネイティブアプリ上で日本語入力ができなくなります。
+* **運用方針**: スクリプト側では無理なデーモン再起動を行わず、インストール完了後に **「デスクトップから一度ログアウトして再ログイン」** を案内する方針としています。再ログインすることで、KWin と Fcitx5 の接続がクリーンに確立され、新バージョンのバイナリが確実に読み込まれます。
+
+---
+
+## アンインストール方法
+
+`pacman` の管理下に置かれているため、不要になった場合は通常のパッケージと同様に完全に削除できます。
+
+```bash
+sudo pacman -R meltype-bin
+```

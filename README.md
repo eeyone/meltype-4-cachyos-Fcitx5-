@@ -18,6 +18,7 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 | :--- | :--- |
 | `install-meltype.fish` | 最新バージョンの確認・ダウンロード・ビルド・インストール・残骸掃除・Fcitx5 反映までを全自動で行う Fish スクリプト |
 | `PKGBUILD` | 手動ビルドや AUR 向け、または参考用の PKGBUILD テンプレート |
+| `tests/test_install_meltype.py` | 外部コマンドをモック化して `install-meltype.fish` の全フローを安全に検証する自動テストスイート |
 | `README.md` | 本ドキュメント |
 
 ---
@@ -50,6 +51,45 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 
 # 特定バージョンを強制指定
 ./install-meltype.fish -f 1.5.0
+```
+
+### 4. リリース状況の確認
+
+現在インストール済みのバージョンと、GitHub の最新正式版・プレリリース版・最近のリリース一覧（`amd64.deb` の有無含む）を確認する場合は `-s` または `--status`（エイリアス: `-l`, `--list`）を指定します。インストール処理は行われません。
+
+```fish
+# リリース状況を表示
+./install-meltype.fish -s
+
+# アセット名やリリース URL も含めて詳細表示
+./install-meltype.fish -s -v
+```
+
+### 5. 詳細ログ出力（デバッグ）
+
+`-v` または `--verbose` を付けると、API リクエスト・ダウンロード URL・`curl` の詳細・生成した `PKGBUILD` などを出力します（エラー時は調査用に一時作業ディレクトリを保持します）。
+
+```fish
+./install-meltype.fish -v --force 1.8.0-pre.3
+```
+
+### 4. リリース状況の確認
+
+現在のインストール済みバージョンと GitHub 上のリリース状況（最新正式版・最新プレリリース・最近のリリース一覧・`amd64.deb` の有無）を確認したい場合は `-s` または `--status`（`-l` / `--list` も可）を指定します。システムへの変更は行いません。
+
+```fish
+./install-meltype.fish -s
+
+# アセット名やリリース URL も併せて表示
+./install-meltype.fish -s -v
+```
+
+### 5. 詳細ログ出力（デバッグ）
+
+`-v` または `--verbose` を付けると、API 照会・`curl` 通信の詳細・生成した `PKGBUILD` を表示し、エラー発生時は調査用に一時作業ディレクトリを保持します。
+
+```fish
+./install-meltype.fish -v --force 1.8.0-pre.3
 ```
 
 ---
@@ -114,4 +154,14 @@ package() {
 
 ```bash
 sudo pacman -R meltype-bin
+```
+
+---
+
+## テストの実行
+
+`tests/test_install_meltype.py` では、`curl`・`pacman`・`sudo`・`makepkg` などを一時ディレクトリ内のモックに差し替えることで、ネットワーク接続・root 権限・システム変更なしで `install-meltype.fish` の動作を検証できます。
+
+```fish
+python3 -m unittest discover -s tests -v
 ```

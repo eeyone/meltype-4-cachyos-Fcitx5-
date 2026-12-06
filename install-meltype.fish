@@ -1,30 +1,139 @@
 #!/usr/bin/env fish
 
 set -l FORCE false
+set -l SHOW_STATUS false
 set -g VERBOSE false
 set -l TARGET_VER ""
 set -l SCRIPT_DIR (pwd)
 set -g REPO "yksr-melt/Meltype"
 set -g FAILED false
 
+# -v / --verbose が有効な場合のみ、デバッグメッセージを標準エラー出力へ表示する
 function log_debug
     if test "$VERBOSE" = true
         echo "[DEBUG] $argv" >&2
     end
 end
 
+# コマンドの使い方と利用可能なオプション一覧を表示する
 function show_usage
     echo "使い方: "(status filename)" [オプション] [バージョン]"
     echo ""
     echo "オプション:"
+    echo "  -s, --status   インストール済みバージョンと GitHub リリース状況を表示"
     echo "  -f, --force    同じバージョンやダウングレードでも強制的に再インストール"
     echo "  -v, --verbose  詳細なデバッグログを表示（エラー時は作業ディレクトリも保持）"
     echo "  -h, --help     このヘルプを表示"
 end
 
+# GitHub Releases API から最新のリリース一覧を取得し、導入済みバージョンと併せて表示する
+# 引数:
+#   current_ver: 現在インストール済みのパッケージバージョン（未導入時は空文字）
+# 戻り値: 0=成功, 1=API 取得または JSON 解析失敗
+function show_release_status --argument-names current_ver
+    set -l API_URL "https://api.github.com/repos/$REPO/releases?per_page=10"
+    echo "==> GitHub API からリリース状況を取得中..."
+    log_debug "GET $API_URL"
+
+    set -l API_TMP (mktemp /tmp/meltype-status-XXXXXX.json)
+    set -l HTTP_CODE (curl -sS -L -o "$API_TMP" -w "%{http_code}" "$API_URL")
+    set -l CURL_STATUS $status
+    log_debug "HTTP_CODE=$HTTP_CODE CURL_STATUS=$CURL_STATUS"
+
+    if test $CURL_STATUS -ne 0 -o "$HTTP_CODE" != "200"
+        echo "エラー: リリース情報の取得に失敗しました。" >&2
+        echo "  API URL: $API_URL" >&2
+        echo "  HTTP ステータス: $HTTP_CODE (curl 終了コード: $CURL_STATUS)" >&2
+        if test "$VERBOSE" = true -a -s "$API_TMP"
+            echo "  レスポンス先頭:" >&2
+            head -n 20 "$API_TMP" >&2
+        end
+        rm -f "$API_TMP"
+        return 1
+    end
+
+    python3 -c '
+import json, re, sys
+
+json_path, current_ver, repo, verbose = sys.argv[1:5]
+verbose = (verbose == "true")
+
+with open(json_path, "r", encoding="utf-8") as f:
+    releases = json.load(f)
+
+releases = [r for r in releases if not r.get("draft")]
+
+def to_pkgver(tag):
+    v = re.sub(r"^v", "", tag or "")
+    v = re.sub(r"-(alpha|beta|rc|pre)", r"\1", v, flags=re.IGNORECASE)
+    v = re.sub(r"[:/\-\s]", ".", v)
+    return v
+
+def find_deb(assets):
+    for a in assets:
+        name = a.get("name", "")
+        if re.match(r"^meltype.*amd64\.deb$", name, re.IGNORECASE):
+            return name
+    for a in assets:
+        name = a.get("name", "")
+        if re.search(r"amd64\.deb$", name, re.IGNORECASE):
+            return name
+    return None
+
+latest_stable = next((r for r in releases if not r.get("prerelease")), None)
+latest_pre = next((r for r in releases if r.get("prerelease")), None)
+
+print("")
+print(f"==> リリース状況 (https://github.com/{repo}/releases)")
+installed_str = ("v" + current_ver) if current_ver else "未インストール"
+print(f"  インストール済み : {installed_str}")
+if latest_stable:
+    dt = (latest_stable.get("published_at") or "")[:10]
+    tag = latest_stable.get("tag_name")
+    print(f"  最新正式版       : {tag} ({dt})")
+else:
+    print("  最新正式版       : なし")
+if latest_pre:
+    dt = (latest_pre.get("published_at") or "")[:10]
+    tag = latest_pre.get("tag_name")
+    print(f"  最新プレリリース : {tag} ({dt})")
+
+print("")
+print(f"==> 最近のリリース一覧 (最新 {len(releases)} 件):")
+for r in releases:
+    tag = r.get("tag_name", "")
+    dt = (r.get("published_at") or "")[:10]
+    is_pre = r.get("prerelease", False)
+    kind = "[プレリリース]" if is_pre else "[正式版]      "
+    badges = []
+    if latest_stable and r is latest_stable:
+        badges.append("[最新]")
+    if current_ver and to_pkgver(tag) == current_ver:
+        badges.append("[導入済]")
+    badge_str = " ".join(badges)
+    deb_name = find_deb(r.get("assets", []))
+    deb_status = "amd64.deb あり" if deb_name else "amd64.deb なし"
+    line = f"  {tag:<16} {dt}  {kind}  ({deb_status})"
+    if badge_str:
+        line += f"  {badge_str}"
+    print(line)
+    if verbose:
+        if deb_name:
+            print(f"      asset: {deb_name}")
+        if r.get("html_url"):
+            url = r.get("html_url")
+            print(f"      url  : {url}")
+' "$API_TMP" "$current_ver" "$REPO" "$VERBOSE"
+    set -l PY_STATUS $status
+    rm -f "$API_TMP"
+    return $PY_STATUS
+end
+
 # 引数のパース（バージョン指定またはオプション）
 for arg in $argv
     switch $arg
+        case -s --status -l --list
+            set SHOW_STATUS true
         case -f --force
             set FORCE true
         case -v --verbose
@@ -41,7 +150,7 @@ for arg in $argv
     end
 end
 
-log_debug "FORCE=$FORCE VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
+log_debug "FORCE=$FORCE SHOW_STATUS=$SHOW_STATUS VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
 
 # 1. 現在インストールされているバージョンを確認
 set -l CURRENT_VER ""
@@ -50,6 +159,11 @@ if pacman -Q meltype-bin >/dev/null 2>&1
     echo "==> インストール済みバージョン: v$CURRENT_VER"
 else
     echo "==> Meltype は現在システムにインストールされていません。"
+end
+
+if test "$SHOW_STATUS" = true
+    show_release_status "$CURRENT_VER"
+    exit $status
 end
 
 # 2. 導入対象のバージョンを決定
@@ -68,7 +182,13 @@ else
 
     set -l LATEST_TAG ""
     if test $CURL_STATUS -eq 0 -a "$HTTP_CODE" = "200"
-        set LATEST_TAG (sed -nE 's/.*"tag_name":\s*"v?([^"]+)".*/\1/p' "$API_TMP" | head -n 1)
+        set LATEST_TAG (python3 -c '
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+tag = data.get("tag_name", "") if isinstance(data, dict) else ""
+print(re.sub(r"^v", "", tag))
+' "$API_TMP" 2>/dev/null)
     end
 
     if test -z "$LATEST_TAG"
@@ -116,6 +236,8 @@ end
 set -g WORK_DIR (mktemp -d /tmp/meltype-build-XXXXXX)
 log_debug "WORK_DIR=$WORK_DIR"
 
+# スクリプト終了時に一時作業ディレクトリ ($WORK_DIR) を削除する
+# ただしエラー発生時かつ -v / --verbose 指定時は原因調査のためディレクトリを保持する
 function cleanup --on-event fish_exit
     if test "$FAILED" = true -a "$VERBOSE" = true
         echo "==> [DEBUG] エラー調査のため作業ディレクトリを保持しました: $WORK_DIR" >&2
@@ -124,13 +246,23 @@ function cleanup --on-event fish_exit
     end
 end
 
+# タグ未発見時のエラー診断用に、GitHub の最近のリリース タグ一覧（プレリリース含む）を標準エラー出力へ表示する
 function show_recent_release_tags
     set -l LIST_API_URL "https://api.github.com/repos/$REPO/releases?per_page=10"
     set -l LIST_JSON "$WORK_DIR/releases-list.json"
     log_debug "GET $LIST_API_URL"
     set -l LIST_HTTP (curl -sS -L -o "$LIST_JSON" -w "%{http_code}" "$LIST_API_URL")
     if test "$LIST_HTTP" = "200"
-        set -l TAGS (sed -nE 's/.*"tag_name":\s*"([^"]+)".*/\1/p' "$LIST_JSON")
+        set -l TAGS (python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if isinstance(data, list):
+    for r in data:
+        t = r.get("tag_name", "")
+        if t:
+            print(t)
+' "$LIST_JSON" 2>/dev/null)
         if test (count $TAGS) -gt 0
             echo "  -> 最近のリリース タグ一覧 (プレリリース含む):" >&2
             for t in $TAGS
@@ -140,6 +272,12 @@ function show_recent_release_tags
     end
 end
 
+# 指定バージョンの GitHub リリースから amd64 向け .deb のダウンロード URL を解決する
+# タグ名は 'v<target_ver>' -> '<target_ver>' の順で照会し、アセットは meltype*amd64.deb を優先する
+# 引数:
+#   target_ver: 対象バージョン文字列（先頭の 'v' を除いたもの）
+# 出力: 見つかった .deb のダウンロード URL（標準出力）
+# 戻り値: 0=解決成功, 1=API 一時エラー（候補ファイル名フォールバック可）, 2=タグまたは .deb 不在（致命的エラー）
 function resolve_deb_asset --argument-names target_ver
     set -l TAG_CANDIDATES "v$target_ver" "$target_ver"
     set -l TAG_JSON "$WORK_DIR/release-tag.json"
@@ -160,7 +298,16 @@ function resolve_deb_asset --argument-names target_ver
     end
 
     if test -n "$FOUND_TAG"
-        set -l ASSETS (sed -nE 's/.*"browser_download_url":\s*"([^"]+)".*/\1/p' "$TAG_JSON")
+        set -l ASSETS (python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if isinstance(data, dict):
+    for a in data.get("assets", []):
+        u = a.get("browser_download_url", "")
+        if u:
+            print(u)
+' "$TAG_JSON" 2>/dev/null)
         # 1) meltype*amd64.deb に一致するアセットを優先検索
         for asset in $ASSETS
             if string match -qi -- '*/meltype*amd64.deb' "$asset"

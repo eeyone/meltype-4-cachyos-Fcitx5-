@@ -57,10 +57,31 @@ with open(log_path, "a", encoding="utf-8") as f:
     f.write("pacman " + " ".join(sys.argv[1:]) + "\\n")
 
 args = sys.argv[1:]
-if "-Q" in args:
+if "-Ql" in args:
     installed = os.environ.get("MOCK_INSTALLED_VER", "")
     if installed:
-        print(f"meltype-bin {installed}-1")
+        print("meltype-bin /usr/lib/fcitx5/meltype.so")
+        print("meltype-bin /opt/meltype/meltype-settings")
+        sys.exit(0)
+    sys.exit(1)
+
+if "-Qkk" in args:
+    installed = os.environ.get("MOCK_INSTALLED_VER", "")
+    if installed:
+        print("meltype-bin: 2 total files, 0 altered files")
+        sys.exit(0)
+    sys.exit(1)
+
+if "-Q" in args:
+    installed = os.environ.get("MOCK_INSTALLED_VER", "")
+    pkg = args[-1] if args else ""
+    if pkg == "meltype-bin":
+        if installed:
+            print(f"meltype-bin {installed}-1")
+            sys.exit(0)
+        sys.exit(1)
+    if pkg in ("fcitx5", "gtk4", "python-gobject", "curl"):
+        print(f"{pkg} 1.0.0-1")
         sys.exit(0)
     sys.exit(1)
 
@@ -191,7 +212,13 @@ sys.exit(0)
 
 # pgrep / fcitx5-remote モック: テスト環境で実 Fcitx5 プロセスへ影響させないためのダミー
 MOCK_PGREP = """#!/usr/bin/env python3
-import sys
+import os, sys
+
+args = " ".join(sys.argv[1:])
+zenzai_out = os.environ.get("MOCK_PGREP_ZENZAI", "")
+if zenzai_out and "llama-server" in args:
+    print(zenzai_out)
+    sys.exit(0)
 sys.exit(1)
 """
 
@@ -342,6 +369,7 @@ class InstallMeltypeTest(unittest.TestCase):
         proc = self._run_script(["--help"])
         self.assertEqual(proc.returncode, 0)
         self.assertIn("-s, --status", proc.stdout)
+        self.assertIn("-d, --doctor", proc.stdout)
         self.assertIn("-f, --force", proc.stdout)
         self.assertIn("-v, --verbose", proc.stdout)
         self.assertEqual(self._read_log(), "")
@@ -557,6 +585,195 @@ class InstallMeltypeTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("makepkg によるビルドに失敗しました", proc.stderr)
         self.assertNotIn("pacman -U", self._read_log())
+
+    # --- 6. 環境・インストール診断レポート (-d / --doctor) ---
+
+    def test_doctor_option_shows_environment_files_and_configs(self):
+        """-d 指定時に環境情報・ファイル設置状況・残骸警告・設定ファイル内容を一括表示し、sudo/curl/makepkg を実行しないことを検証する"""
+        sys_root = self.tmp_dir / "sysroot"
+        (sys_root / "etc").mkdir(parents=True)
+        (sys_root / "etc" / "os-release").write_text('PRETTY_NAME="Test Arch Linux"\n', encoding="utf-8")
+
+        # 設置済み主要ファイルと設定ファイルを用意
+        (sys_root / "usr" / "lib" / "fcitx5").mkdir(parents=True)
+        (sys_root / "usr" / "lib" / "fcitx5" / "meltype.so").write_bytes(b"elf")
+        (sys_root / "usr" / "share" / "fcitx5" / "addon").mkdir(parents=True)
+        (sys_root / "usr" / "share" / "fcitx5" / "addon" / "meltype.conf").write_text("[Addon]\nName=Meltype\n", encoding="utf-8")
+        (sys_root / "opt" / "meltype" / "zenzai").mkdir(parents=True)
+        (sys_root / "opt" / "meltype" / "zenzai" / "zenz-test.gguf").write_bytes(b"0" * 1024)
+
+        # 旧バージョンの残骸ファイルを配置
+        (sys_root / "usr" / "local" / "bin").mkdir(parents=True)
+        (sys_root / "usr" / "local" / "bin" / "meltype-old").write_text("old", encoding="utf-8")
+
+        # ユーザー設定ファイルを用意
+        cfg_root = self.xdg_dir / "config"
+        (cfg_root / "fcitx5").mkdir(parents=True)
+        (cfg_root / "fcitx5" / "profile").write_text("[Groups/0]\nName=Default\n", encoding="utf-8")
+        (cfg_root / "meltype").mkdir(parents=True)
+        (cfg_root / "meltype" / "settings.json").write_text('{"zenzai": true}\n', encoding="utf-8")
+
+        proc = self._run_script(
+            ["-d"],
+            installed_ver="1.8.0pre.3",
+            extra_env={
+                "MELTYPE_SYS_ROOT": str(sys_root),
+                "XDG_SESSION_TYPE": "wayland",
+                "GTK_IM_MODULE": "fcitx",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Test Arch Linux", proc.stdout)
+        self.assertIn("wayland", proc.stdout)
+        self.assertIn("meltype-bin 1.8.0pre.3-1", proc.stdout)
+        self.assertIn("pacman -Qkk 整合性  : OK", proc.stdout)
+        self.assertIn("[OK]   /usr/lib/fcitx5/meltype.so", proc.stdout)
+        self.assertIn("[OK]   /opt/meltype/zenzai/zenz-test.gguf", proc.stdout)
+        self.assertIn("[欠損] /opt/meltype/meltype-settings", proc.stdout)
+        self.assertIn("[警告] 以下が残存しています", proc.stdout)
+        self.assertIn("/usr/local/bin/meltype-old", proc.stdout)
+        self.assertIn("Name=Meltype", proc.stdout)
+        self.assertIn('{"zenzai": true}', proc.stdout)
+        # 読み取り専用のため sudo / curl / makepkg は一切実行されないこと
+        log_lines = self._read_log().splitlines()
+        self.assertFalse(any(line.startswith("sudo ") for line in log_lines))
+        self.assertFalse(any(line.startswith("curl ") for line in log_lines))
+        self.assertFalse(any(line.startswith("makepkg ") for line in log_lines))
+
+    def test_doctor_verbose_includes_fcitx5_config_and_package_file_list(self):
+        """--report -v 指定時に fcitx5/config の内容と pacman 管理ファイル一覧も追加表示されることを検証する"""
+        sys_root = self.tmp_dir / "sysroot_v"
+        sys_root.mkdir()
+        cfg_root = self.xdg_dir / "config"
+        (cfg_root / "fcitx5").mkdir(parents=True)
+        (cfg_root / "fcitx5" / "config").write_text("[Hotkey]\nTriggerKeys=Control+space\n", encoding="utf-8")
+
+        proc = self._run_script(
+            ["--report", "-v"],
+            installed_ver="1.8.0pre.3",
+            extra_env={"MELTYPE_SYS_ROOT": str(sys_root)},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("TriggerKeys=Control+space", proc.stdout)
+        self.assertIn("### 6. pacman 管理ファイル一覧 (-v)", proc.stdout)
+        self.assertIn("meltype-bin /usr/lib/fcitx5/meltype.so", proc.stdout)
+
+    def test_doctor_apprules_filters_linux_and_specific_apps(self):
+        """-d で config.json の AppRules から Linux 向けアプリ (ghostty/alacritty) のみ抽出し、-a で特定アプリ絞込・-v で全件表示できることを検証する"""
+        sys_root = self.tmp_dir / "sysroot_apprules"
+        sys_root.mkdir()
+        cfg_root = self.xdg_dir / "config"
+        (cfg_root / "meltype").mkdir(parents=True)
+
+        config_data = {
+            "ZenzaiEnabled": True,
+            "AppRules": [
+                {"AppName": "powershell.exe", "Mode": "Direct"},
+                {"AppName": "com.apple.Terminal", "Mode": "Direct"},
+                {"AppName": "com.mitchellh.ghostty", "Mode": "Direct"},
+                {"AppName": "Alacritty", "Mode": "Direct"},
+            ],
+        }
+        (cfg_root / "meltype" / "config.json").write_text(
+            json.dumps(config_data, indent=2),
+            encoding="utf-8",
+        )
+
+        # 1) デフォルト (-d): Linux 向けのみ抽出し Windows (.exe) / macOS (com.apple.*) は除外されること
+        proc_default = self._run_script(
+            ["-d"],
+            installed_ver="1.8.0pre.3",
+            extra_env={"MELTYPE_SYS_ROOT": str(sys_root)},
+        )
+        self.assertEqual(proc_default.returncode, 0, msg=proc_default.stderr)
+        self.assertIn("AppRules: 2/4 件表示, Linux 向けのみ抽出", proc_default.stdout)
+        self.assertIn("com.mitchellh.ghostty", proc_default.stdout)
+        self.assertIn("Alacritty", proc_default.stdout)
+        self.assertNotIn("powershell.exe", proc_default.stdout)
+        self.assertNotIn("com.apple.Terminal", proc_default.stdout)
+
+        # 2) 特定アプリ指定 (-d -a ghostty): ghostty のみ表示されること
+        proc_app = self._run_script(
+            ["-d", "-a", "ghostty"],
+            installed_ver="1.8.0pre.3",
+            extra_env={"MELTYPE_SYS_ROOT": str(sys_root)},
+        )
+        self.assertEqual(proc_app.returncode, 0, msg=proc_app.stderr)
+        self.assertIn("AppRules: 1/4 件表示, 指定アプリ絞込: ghostty", proc_app.stdout)
+        self.assertIn("com.mitchellh.ghostty", proc_app.stdout)
+        self.assertNotIn("Alacritty", proc_app.stdout)
+
+        # 3) 詳細表示 (-d -v): 全 4 件が表示されること
+        proc_verbose = self._run_script(
+            ["-d", "-v"],
+            installed_ver="1.8.0pre.3",
+            extra_env={"MELTYPE_SYS_ROOT": str(sys_root)},
+        )
+        self.assertEqual(proc_verbose.returncode, 0, msg=proc_verbose.stderr)
+        self.assertIn("AppRules: 4/4 件表示, 全件 (-v)", proc_verbose.stdout)
+        self.assertIn("powershell.exe", proc_verbose.stdout)
+        self.assertIn("com.apple.Terminal", proc_verbose.stdout)
+
+    def test_doctor_masks_by_default_and_unmasks_with_no_mask(self):
+        """-d の既定動作でホームディレクトリ・シークレットキー・URL認証・プロセス機密引数・プライベートIPがマスクされ、--no-mask 指定時は生値が表示されることを検証する"""
+        sys_root = self.tmp_dir / "sysroot_mask"
+        sys_root.mkdir()
+        fake_home = self.tmp_dir / "home_secret_user"
+        cfg_dir = fake_home / ".config"
+        data_dir = fake_home / ".local" / "share"
+        (cfg_dir / "meltype").mkdir(parents=True)
+        (data_dir / "meltype").mkdir(parents=True)
+
+        config_data = {
+            "UserDictPath": f"{fake_home}/.local/share/meltype/user.dict",
+            "ApiKey": "sk-live-secret-12345",
+            "ProxyUrl": "http://alice:s3cr3t@192.168.1.50:8080/api?token=tok_abc",
+            "LocalEndpoint": "http://127.0.0.1:8081",
+            "AppRules": [
+                {"AppName": "com.mitchellh.ghostty", "Mode": "Direct"},
+            ],
+        }
+        (cfg_dir / "meltype" / "config.json").write_text(
+            json.dumps(config_data, indent=2),
+            encoding="utf-8",
+        )
+
+        common_env = {
+            "MELTYPE_SYS_ROOT": str(sys_root),
+            "HOME": str(fake_home),
+            "XDG_CONFIG_HOME": str(cfg_dir),
+            "XDG_DATA_HOME": str(data_dir),
+            "MOCK_PGREP_ZENZAI": "12345 /opt/meltype/zenzai/llama-server --host 10.0.0.15 --api-key my-llama-secret",
+        }
+
+        # 1) デフォルト (-d): オプションなしで自動マスクされること
+        proc = self._run_script(["-d"], installed_ver="1.8.0pre.3", extra_env=common_env)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("マスク  : 有効", proc.stdout)
+        self.assertIn("~/.config/meltype/config.json", proc.stdout)
+        self.assertIn("~/.local/share/meltype/user.dict", proc.stdout)
+        self.assertNotIn(str(fake_home), proc.stdout)
+        self.assertNotIn("home_secret_user", proc.stdout)
+        self.assertIn('"ApiKey": "<REDACTED>"', proc.stdout)
+        self.assertNotIn("sk-live-secret-12345", proc.stdout)
+        self.assertIn("http://<REDACTED>@<PRIVATE_IP>:8080/api?token=<REDACTED>", proc.stdout)
+        self.assertNotIn("alice:s3cr3t", proc.stdout)
+        self.assertNotIn("tok_abc", proc.stdout)
+        self.assertIn("--host <PRIVATE_IP> --api-key <REDACTED>", proc.stdout)
+        self.assertNotIn("my-llama-secret", proc.stdout)
+        self.assertNotIn("10.0.0.15", proc.stdout)
+        self.assertNotIn("192.168.1.50", proc.stdout)
+        # ループバック (127.0.0.1) は診断上必要なためマスクしない
+        self.assertIn("http://127.0.0.1:8081", proc.stdout)
+
+        # 2) --no-mask 指定時: マスク解除され生値が表示されること
+        proc_raw = self._run_script(["-d", "--no-mask"], installed_ver="1.8.0pre.3", extra_env=common_env)
+        self.assertEqual(proc_raw.returncode, 0, msg=proc_raw.stderr)
+        self.assertIn("マスク  : 無効", proc_raw.stdout)
+        self.assertIn(str(fake_home), proc_raw.stdout)
+        self.assertIn("sk-live-secret-12345", proc_raw.stdout)
+        self.assertIn("10.0.0.15", proc_raw.stdout)
+        self.assertIn("my-llama-secret", proc_raw.stdout)
 
 
 if __name__ == "__main__":

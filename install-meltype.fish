@@ -2,6 +2,9 @@
 
 set -l FORCE false
 set -l SHOW_STATUS false
+set -l SHOW_DOCTOR false
+set -g MASK_SENSITIVE true
+set -g APP_FILTERS
 set -g VERBOSE false
 set -l TARGET_VER ""
 set -l SCRIPT_DIR (pwd)
@@ -20,10 +23,78 @@ function show_usage
     echo "使い方: "(status filename)" [オプション] [バージョン]"
     echo ""
     echo "オプション:"
-    echo "  -s, --status   インストール済みバージョンと GitHub リリース状況を表示"
-    echo "  -f, --force    同じバージョンやダウングレードでも強制的に再インストール"
-    echo "  -v, --verbose  詳細なデバッグログを表示（エラー時は作業ディレクトリも保持）"
-    echo "  -h, --help     このヘルプを表示"
+    echo "  -s, --status      インストール済みバージョンと GitHub リリース状況を表示"
+    echo "  -d, --doctor      設置ファイル・設定値・バグ報告用の環境情報を一括表示（既定で機密情報をマスク）"
+    echo "  -a, --app <名前>  -d 実行時に AppRules を指定アプリ名で絞り込み（カンマ区切り・複数指定可）"
+    echo "  --no-mask         -d 実行時のマスク（ホームディレクトリ・認証情報・プライベートIP等）を解除"
+    echo "  -f, --force       同じバージョンやダウングレードでも強制的に再インストール"
+    echo "  -v, --verbose     詳細なデバッグログを表示（エラー時は作業ディレクトリも保持）"
+    echo "  -h, --help        このヘルプを表示"
+end
+
+# 標準入力に含まれる機密・個人情報（ホームディレクトリ・シークレット系設定値・URL 認証情報・
+# プロセス引数の機密フラグ・プライベート IP）をマスクして出力する
+# GitHub Issue 等への投稿時に安全に共有するためのフィルタとして使用する
+function redact_report_stream
+    python3 -c '
+import re, sys
+
+home = sys.argv[1].rstrip("/")
+data = sys.stdin.read()
+
+# 1. ホームディレクトリパスを ~ に置換
+if home:
+    data = data.replace(home, "~")
+
+# 2. JSON 形式のシークレット系キー値をマスク
+secret_keys = r"(?:api[_-]?key|token|secret|password|passwd|credential|authorization|access[_-]?key|private[_-]?key)"
+data = re.sub(
+    rf"(\"[A-Za-z0-9_.-]*{secret_keys}[A-Za-z0-9_.-]*\"\s*:\s*)\"[^\"]*\"",
+    lambda m: m.group(1) + "\"<REDACTED>\"",
+    data,
+    flags=re.IGNORECASE,
+)
+
+# 3. INI / conf 形式 (Key=Value) のシークレット系キー値をマスク
+data = re.sub(
+    rf"^(\s*[A-Za-z0-9_.-]*{secret_keys}[A-Za-z0-9_.-]*\s*=\s*).+$",
+    r"\1<REDACTED>",
+    data,
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+
+# 4. URL 内の認証情報 (scheme://user:pass@host) をマスク
+data = re.sub(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"\x27]+:[^/\s@\"\x27]+)@",
+    r"\1<REDACTED>@",
+    data,
+)
+
+# 5. URL クエリパラメータ内の認証トークン (?api_key=... 等) をマスク
+data = re.sub(
+    r"([?&](?:api[_-]?key|token|access_token|secret|password|key)=)([^&\s\"\x27]+)",
+    r"\1<REDACTED>",
+    data,
+    flags=re.IGNORECASE,
+)
+
+# 6. プロセス引数 (pgrep -a) に含まれる機密フラグ (--api-key xxx 等) をマスク
+data = re.sub(
+    r"(--?(?:api[_-]?key|token|secret|password|passwd|auth)(?:=|\s+))([^\s\"\x27)]+)",
+    r"\1<REDACTED>",
+    data,
+    flags=re.IGNORECASE,
+)
+
+# 7. プライベート IP アドレスをマスク (127.0.0.1 は除外)
+data = re.sub(
+    r"\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b",
+    "<PRIVATE_IP>",
+    data,
+)
+
+sys.stdout.write(data)
+' "$HOME"
 end
 
 # GitHub Releases API から最新のリリース一覧を取得し、導入済みバージョンと併せて表示する
@@ -129,11 +200,388 @@ for r in releases:
     return $PY_STATUS
 end
 
+# 現在のインストール状況（各ファイルの設置状況・設定値）およびバグ報告用の環境情報を一括表示する
+# 引数:
+#   current_ver: 現在インストール済みのパッケージバージョン（未導入時は空文字）
+# 備考: 読み取り専用で実行され、sudo・ネットワーク通信・システム変更は行わない
+function show_bug_report_info --argument-names current_ver
+    set -l SYS_ROOT ""
+    if set -q MELTYPE_SYS_ROOT
+        set SYS_ROOT "$MELTYPE_SYS_ROOT"
+    end
+
+    set -l CONFIG_BASE "$HOME/.config"
+    if test -n "$XDG_CONFIG_HOME"
+        set CONFIG_BASE "$XDG_CONFIG_HOME"
+    end
+
+    set -l DATA_BASE "$HOME/.local/share"
+    if test -n "$XDG_DATA_HOME"
+        set DATA_BASE "$XDG_DATA_HOME"
+    end
+
+    echo "=================================================================="
+    echo " Meltype 環境・インストール診断レポート (Bug Report 用)"
+    echo "=================================================================="
+    echo "生成日時: "(date -Iseconds)
+    if test "$MASK_SENSITIVE" = true
+        echo "マスク  : 有効 (ホームディレクトリ・認証情報・プライベートIP等をマスク / 解除は --no-mask)"
+    else
+        echo "マスク  : 無効 (--no-mask 指定。公開前に機密情報が含まれないか確認してください)"
+    end
+    echo ""
+
+    echo "### 1. システム・デスクトップ環境"
+    set -l OS_NAME "不明"
+    if test -r "$SYS_ROOT/etc/os-release"
+        set -l PRETTY (sed -nE 's/^PRETTY_NAME="?([^"]+)"?$/\1/p' "$SYS_ROOT/etc/os-release" | head -n 1)
+        if test -n "$PRETTY"
+            set OS_NAME "$PRETTY"
+        end
+    end
+    printf "  %-20s: %s\n" "OS" "$OS_NAME"
+    printf "  %-20s: %s (%s)\n" "カーネル" (uname -r) (uname -m)
+    printf "  %-20s: %s\n" "Fish" (fish --version)
+    printf "  %-20s: %s\n" "XDG_SESSION_TYPE" (test -n "$XDG_SESSION_TYPE"; and echo "$XDG_SESSION_TYPE"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "XDG_CURRENT_DESKTOP" (test -n "$XDG_CURRENT_DESKTOP"; and echo "$XDG_CURRENT_DESKTOP"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "DESKTOP_SESSION" (test -n "$DESKTOP_SESSION"; and echo "$DESKTOP_SESSION"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "GTK_IM_MODULE" (test -n "$GTK_IM_MODULE"; and echo "$GTK_IM_MODULE"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "QT_IM_MODULE" (test -n "$QT_IM_MODULE"; and echo "$QT_IM_MODULE"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "XMODIFIERS" (test -n "$XMODIFIERS"; and echo "$XMODIFIERS"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "SDL_IM_MODULE" (test -n "$SDL_IM_MODULE"; and echo "$SDL_IM_MODULE"; or echo "(未設定)")
+    printf "  %-20s: %s\n" "GLFW_IM_MODULE" (test -n "$GLFW_IM_MODULE"; and echo "$GLFW_IM_MODULE"; or echo "(未設定)")
+    echo ""
+
+    echo "### 2. パッケージ情報"
+    for pkg in meltype-bin fcitx5 fcitx5-gtk fcitx5-qt fcitx5-configtool gtk4 python-gobject curl
+        set -l PKG_INFO (pacman -Q "$pkg" 2>/dev/null)
+        if test $status -eq 0 -a -n "$PKG_INFO"
+            printf "  %-18s: %s\n" "$pkg" "$PKG_INFO"
+        else
+            printf "  %-18s: 未インストール\n" "$pkg"
+        end
+    end
+    echo ""
+
+    echo "### 3. プロセス・稼働状況"
+    set -l FCITX_PROC (pgrep -a -x fcitx5 2>/dev/null)
+    if test $status -eq 0 -a -n "$FCITX_PROC"
+        echo "  fcitx5            : 稼働中 ($FCITX_PROC)"
+        if type -q fcitx5-remote
+            set -l CUR_IM (fcitx5-remote -n 2>/dev/null)
+            if test $status -eq 0 -a -n "$CUR_IM"
+                echo "  fcitx5-remote -n  : $CUR_IM"
+            else
+                echo "  fcitx5-remote -n  : 応答なし"
+            end
+        end
+    else
+        echo "  fcitx5            : 停止中"
+    end
+
+    set -l MOZC_PROC (pgrep -a -f meltype_mozc_helper 2>/dev/null)
+    if test $status -eq 0 -a -n "$MOZC_PROC"
+        echo "  mozc_helper       : 稼働中 ($MOZC_PROC)"
+    else
+        echo "  mozc_helper       : 停止中"
+    end
+
+    set -l ZENZAI_PROC (pgrep -a -f '/opt/meltype/zenzai/llama-server' 2>/dev/null)
+    if test $status -eq 0 -a -n "$ZENZAI_PROC"
+        echo "  zenzai(llama)     : 稼働中 ($ZENZAI_PROC)"
+    else
+        echo "  zenzai(llama)     : 停止中"
+    end
+    echo ""
+
+    echo "### 4. ファイル設置状況"
+    if test -n "$current_ver"
+        set -l PKG_FILES (pacman -Ql meltype-bin 2>/dev/null)
+        set -l PKG_FILE_COUNT (count $PKG_FILES)
+        echo "  pacman 管理ファイル数: $PKG_FILE_COUNT 件"
+
+        set -l QKK_OUT (pacman -Qkk meltype-bin 2>&1)
+        set -l QKK_STATUS $status
+        if test $QKK_STATUS -eq 0
+            echo "  pacman -Qkk 整合性  : OK"
+        else
+            echo "  pacman -Qkk 整合性  : 警告あり"
+            set -l QKK_LIMIT 20
+            if test "$VERBOSE" = true
+                set QKK_LIMIT (count $QKK_OUT)
+            end
+            set -l shown 0
+            for line in $QKK_OUT
+                set shown (math $shown + 1)
+                if test $shown -le $QKK_LIMIT
+                    echo "    $line"
+                end
+            end
+            if test (count $QKK_OUT) -gt $QKK_LIMIT
+                echo "    ... (他 "(math (count $QKK_OUT) - $QKK_LIMIT)" 行省略。全件表示は -d -v を使用)"
+                echo "    $QKK_OUT[-1]"
+            end
+        end
+    end
+
+    set -l APP_FILTER_CSV (string join ',' -- $APP_FILTERS)
+    python3 -c '
+import glob, json, os, stat, sys
+from pathlib import Path
+
+sys_root, config_base, data_base, verbose, app_filter_csv = sys.argv[1:6]
+verbose = (verbose == "true")
+app_filters = [s.strip().lower() for s in app_filter_csv.split(",") if s.strip()]
+
+def join_root(rel_abs_path):
+    if not sys_root:
+        return Path(rel_abs_path)
+    return Path(sys_root) / rel_abs_path.lstrip("/")
+
+key_files = [
+    "/usr/lib/fcitx5/meltype.so",
+    "/usr/share/fcitx5/addon/meltype.conf",
+    "/usr/share/fcitx5/inputmethod/meltype.conf",
+    "/usr/bin/meltype-settings",
+    "/opt/meltype/meltype-settings",
+    "/opt/meltype/libMeltypeNative.so",
+    "/opt/meltype/mozc/meltype_mozc_helper",
+    "/opt/meltype/zenzai/llama-server",
+]
+
+print("  主要ファイル:")
+for rel in key_files:
+    p = join_root(rel)
+    if p.is_symlink():
+        target = os.readlink(p)
+        exists = p.exists()
+        status = "[OK]  " if exists else "[壊れ]"
+        print(f"    {status} {rel} -> {target}")
+    elif p.is_file():
+        size = p.stat().st_size
+        mode = oct(stat.S_IMODE(p.stat().st_mode))
+        print(f"    [OK]   {rel} ({size} bytes, mode={mode})")
+    else:
+        print(f"    [欠損] {rel}")
+
+# Zenzai モデルファイル (*.gguf) の設置状況
+zenzai_dir = join_root("/opt/meltype/zenzai")
+gguf_files = sorted(zenzai_dir.glob("*.gguf")) if zenzai_dir.is_dir() else []
+if gguf_files:
+    for g in gguf_files:
+        mb = g.stat().st_size / (1024 * 1024)
+        print(f"    [OK]   /opt/meltype/zenzai/{g.name} ({mb:.1f} MiB)")
+else:
+    print("    [欠損] /opt/meltype/zenzai/*.gguf")
+
+# 旧手動インストールの残骸チェック
+remnant_patterns = [
+    "/usr/local/bin/meltype*",
+    "/usr/local/lib/*meltype*",
+    "/usr/local/share/fcitx5/addon/*meltype*",
+    "/usr/local/share/fcitx5/inputmethod/*meltype*",
+    "/usr/local/share/meltype",
+    "/usr/lib/x86_64-linux-gnu/fcitx5/meltype.so",
+]
+remnants = []
+for pat in remnant_patterns:
+    full_pat = str(join_root(pat))
+    for matched in sorted(glob.glob(full_pat)):
+        display = matched[len(sys_root):] if (sys_root and matched.startswith(sys_root)) else matched
+        remnants.append(display)
+
+if remnants:
+    print("  旧バージョンの残骸ファイル: [警告] 以下が残存しています")
+    for r in remnants:
+        print(f"    - {r}")
+else:
+    print("  旧バージョンの残骸ファイル: なし")
+
+print("")
+print("### 5. 設定ファイルと設定値")
+
+def dump_text_file(label, path, max_lines=120):
+    if not path.is_file():
+        print(f"  - {label}: (存在しません)")
+        return
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"  - {label}: (読み取り不可: {e})")
+        return
+    lines = text.splitlines()
+    print(f"  - {label} ({len(lines)} 行):")
+    for line in lines[:max_lines]:
+        print(f"      {line}")
+    if len(lines) > max_lines:
+        print(f"      ... (以下 {len(lines) - max_lines} 行省略)")
+
+# システム側 Fcitx5 定義ファイル
+dump_text_file("/usr/share/fcitx5/addon/meltype.conf", join_root("/usr/share/fcitx5/addon/meltype.conf"))
+dump_text_file("/usr/share/fcitx5/inputmethod/meltype.conf", join_root("/usr/share/fcitx5/inputmethod/meltype.conf"))
+
+# ユーザー側 Fcitx5 設定
+cfg_dir = Path(config_base)
+dump_text_file(f"{cfg_dir}/fcitx5/profile", cfg_dir / "fcitx5" / "profile")
+dump_text_file(f"{cfg_dir}/fcitx5/conf/meltype.conf", cfg_dir / "fcitx5" / "conf" / "meltype.conf")
+if verbose:
+    dump_text_file(f"{cfg_dir}/fcitx5/config", cfg_dir / "fcitx5" / "config")
+
+# ユーザー側 Meltype 設定ディレクトリ (meltype / Meltype の両方を確認)
+def is_linux_app_rule(key, val):
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if k.lower() in ("platform", "os") and isinstance(v, str):
+                lv = v.strip().lower()
+                if lv in ("windows", "win", "win32", "macos", "mac", "darwin", "osx"):
+                    return False
+                if lv in ("linux", "all", ""):
+                    return True
+    texts = []
+    if key is not None:
+        texts.append(str(key))
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if isinstance(v, str):
+                texts.append(v)
+    elif isinstance(val, str):
+        texts.append(val)
+    for t in texts:
+        lt = t.strip().lower()
+        if lt.endswith(".exe") or lt.endswith(".app") or lt.startswith("com.apple."):
+            return False
+    return True
+
+def matches_app_filter(key, val, filters):
+    haystack = (str(key) + " " if key is not None else "") + json.dumps(val, ensure_ascii=False)
+    lh = haystack.lower()
+    return any(f in lh for f in filters)
+
+def dump_meltype_config_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        dump_text_file(str(path), path)
+        return
+    if not isinstance(data, dict):
+        dump_text_file(str(path), path)
+        return
+
+    app_rules_key = next((k for k in data.keys() if k.lower() in ("apprules", "app_rules")), None)
+    base_data = {k: v for k, v in data.items() if k != app_rules_key}
+    print(f"  - {path} (基本設定):")
+    formatted = json.dumps(base_data, ensure_ascii=False, indent=2)
+    for line in formatted.splitlines():
+        print(f"      {line}")
+
+    if app_rules_key is None:
+        print(f"  - {path} (AppRules): (未設定)")
+        return
+
+    raw_rules = data[app_rules_key]
+    if isinstance(raw_rules, list):
+        items = [(None, item) for item in raw_rules]
+    elif isinstance(raw_rules, dict):
+        items = list(raw_rules.items())
+    else:
+        print(f"  - {path} ({app_rules_key}): {json.dumps(raw_rules, ensure_ascii=False)}")
+        return
+
+    total = len(items)
+    if app_filters:
+        filtered = [(k, v) for (k, v) in items if matches_app_filter(k, v, app_filters)]
+        joined = ", ".join(app_filters)
+        mode_label = f"指定アプリ絞込: {joined}"
+    elif verbose:
+        filtered = items
+        mode_label = "全件 (-v)"
+    else:
+        filtered = [(k, v) for (k, v) in items if is_linux_app_rule(k, v)]
+        mode_label = "Linux 向けのみ抽出"
+
+    print(f"  - {path} ({app_rules_key}: {len(filtered)}/{total} 件表示, {mode_label}):")
+    if not filtered:
+        print("      (該当するアプリ別設定なし)")
+    else:
+        for k, v in filtered:
+            val_str = json.dumps(v, ensure_ascii=False)
+            if k is not None:
+                print(f"      {k}: {val_str}")
+            else:
+                print(f"      - {val_str}")
+    if not app_filters and not verbose and len(filtered) < total:
+        print(f"      ... (他 {total - len(filtered)} 件の非 Linux 向けルールを省略。全件表示は -d -v、特定アプリは -d -a <名前>)")
+
+meltype_cfg_dirs = []
+for name in ("meltype", "Meltype"):
+    d = cfg_dir / name
+    if d.is_dir() and d.resolve() not in [x.resolve() for x in meltype_cfg_dirs]:
+        meltype_cfg_dirs.append(d)
+
+found_config_json = False
+if meltype_cfg_dirs:
+    text_exts = {".json", ".toml", ".conf", ".ini", ".yaml", ".yml", ".cfg", ".txt"}
+    for meltype_cfg_dir in meltype_cfg_dirs:
+        entries = sorted(p for p in meltype_cfg_dir.rglob("*") if p.is_file())
+        if entries:
+            for p in entries:
+                if p.name.lower() == "config.json":
+                    found_config_json = True
+                    dump_meltype_config_json(p)
+                elif p.suffix.lower() in text_exts and p.stat().st_size <= 65536:
+                    dump_text_file(str(p), p)
+                else:
+                    print(f"  - {p}: ({p.stat().st_size} bytes, 内容表示対象外)")
+        else:
+            print(f"  - {meltype_cfg_dir}: (空のディレクトリ)")
+else:
+    print(f"  - {cfg_dir}/meltype: (存在しません)")
+
+# ユーザーデータディレクトリ (辞書本体の中身は個人情報保護のため表示せずファイル一覧のみ)
+meltype_data_dir = Path(data_base) / "meltype"
+if meltype_data_dir.is_dir():
+    if not found_config_json and (meltype_data_dir / "config.json").is_file():
+        dump_meltype_config_json(meltype_data_dir / "config.json")
+    entries = sorted(p for p in meltype_data_dir.rglob("*") if p.is_file())
+    print(f"  - {meltype_data_dir}: ({len(entries)} ファイル)")
+    for p in entries[:30]:
+        print(f"      {p.relative_to(meltype_data_dir)} ({p.stat().st_size} bytes)")
+    if len(entries) > 30:
+        print(f"      ... (他 {len(entries) - 30} ファイル)")
+else:
+    print(f"  - {meltype_data_dir}: (存在しません)")
+' "$SYS_ROOT" "$CONFIG_BASE" "$DATA_BASE" "$VERBOSE" "$APP_FILTER_CSV"
+
+    if test "$VERBOSE" = true -a -n "$current_ver"
+        echo ""
+        echo "### 6. pacman 管理ファイル一覧 (-v)"
+        pacman -Ql meltype-bin 2>/dev/null | sed 's/^/  /'
+    end
+
+    return 0
+end
+
 # 引数のパース（バージョン指定またはオプション）
+set -l EXPECT_APP false
 for arg in $argv
+    if test "$EXPECT_APP" = true
+        set -a APP_FILTERS "$arg"
+        set EXPECT_APP false
+        continue
+    end
     switch $arg
         case -s --status -l --list
             set SHOW_STATUS true
+        case -d --doctor --report
+            set SHOW_DOCTOR true
+        case --no-mask --raw
+            set MASK_SENSITIVE false
+        case -m --mask-home --redact
+            set MASK_SENSITIVE true
+        case -a --app
+            set EXPECT_APP true
+        case '--app=*'
+            set -a APP_FILTERS (string replace -r '^--app=' '' -- $arg)
         case -f --force
             set FORCE true
         case -v --verbose
@@ -150,7 +598,13 @@ for arg in $argv
     end
 end
 
-log_debug "FORCE=$FORCE SHOW_STATUS=$SHOW_STATUS VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
+if test "$EXPECT_APP" = true
+    echo "エラー: --app / -a にはアプリ名を指定してください。" >&2
+    show_usage >&2
+    exit 1
+end
+
+log_debug "FORCE=$FORCE SHOW_STATUS=$SHOW_STATUS SHOW_DOCTOR=$SHOW_DOCTOR MASK_SENSITIVE=$MASK_SENSITIVE APP_FILTERS='$APP_FILTERS' VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
 
 # 1. 現在インストールされているバージョンを確認
 set -l CURRENT_VER ""
@@ -159,6 +613,16 @@ if pacman -Q meltype-bin >/dev/null 2>&1
     echo "==> インストール済みバージョン: v$CURRENT_VER"
 else
     echo "==> Meltype は現在システムにインストールされていません。"
+end
+
+if test "$SHOW_DOCTOR" = true
+    if test "$MASK_SENSITIVE" = true
+        show_bug_report_info "$CURRENT_VER" | redact_report_stream
+        exit $pipestatus[1]
+    else
+        show_bug_report_info "$CURRENT_VER"
+        exit $status
+    end
 end
 
 if test "$SHOW_STATUS" = true

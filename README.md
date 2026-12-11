@@ -65,23 +65,30 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 ./install-meltype.fish -s -v
 ```
 
-### 5. 詳細ログ出力（デバッグ）
+### 5. インストール状況・バグ報告用環境情報の一括表示
+
+現在のインストール状況（主要ファイルの設置状況・`pacman` 整合性・旧残骸の有無・設定ファイルの内容）と、バグ報告の基礎となる環境情報（OS・カーネル・Wayland/X11・IME 環境変数・関連パッケージ・プロセス稼働状況）を一括表示するには `-d` または `--doctor`（エイリアス: `--report`）を指定します。読み取り専用で実行され、**既定でホームディレクトリ・認証情報・プライベート IP 等が自動マスク**されるため、そのまま GitHub Issue へ貼り付けられます。
+
+```fish
+# 環境・インストール診断レポートを表示（既定で機密情報をマスク、AppRules は Linux 向けのみ抽出）
+./install-meltype.fish -d
+
+# AppRules を特定のアプリ名で絞り込んで表示（カンマ区切り・複数指定可）
+./install-meltype.fish -d -a ghostty,alacritty
+
+# fcitx5/config・AppRules 全件・pacman 管理ファイル全一覧も含めて表示（マスクは維持）
+./install-meltype.fish -d -v
+
+# ローカル調査用にマスクを解除して生値を表示（エイリアス: --raw）
+./install-meltype.fish -d --no-mask
+```
+
+### 6. 詳細ログ出力（デバッグ）
 
 `-v` または `--verbose` を付けると、API リクエスト・ダウンロード URL・`curl` の詳細・生成した `PKGBUILD` などを出力します（エラー時は調査用に一時作業ディレクトリを保持します）。
 
 ```fish
 ./install-meltype.fish -v --force 1.8.0-pre.3
-```
-
-### 4. リリース状況の確認
-
-現在のインストール済みバージョンと GitHub 上のリリース状況（最新正式版・最新プレリリース・最近のリリース一覧・`amd64.deb` の有無）を確認したい場合は `-s` または `--status`（`-l` / `--list` も可）を指定します。システムへの変更は行いません。
-
-```fish
-./install-meltype.fish -s
-
-# アセット名やリリース URL も併せて表示
-./install-meltype.fish -s -v
 ```
 
 ### 5. 詳細ログ出力（デバッグ）

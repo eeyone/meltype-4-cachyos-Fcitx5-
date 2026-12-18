@@ -86,17 +86,28 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 ./install-meltype.fish -d --no-mask
 ```
 
+#### `fcitx5 DebugInfo` の見方（注目ポイント）
+
+`./install-meltype.fish -d --delay 3` 実行後、3 秒以内に対象アプリ（例: Ghostty）をクリックしてフォーカスすると、`### 3. プロセス・稼働状況` の `fcitx5 DebugInfo` に以下のような行が出力されます。
+
+```text
+IC [9a51f52a...] program:com.mitchellh.ghostty frontend:wayland cap:100000072 focus:1
+```
+
+注目すべき項目は以下の 4 点です：
+
+| 項目 | 見方・判定ポイント |
+| :--- | :--- |
+| **`focus:1`** | 取得時にフォーカスしていたアプリを示す（対象アプリが `focus:1` になっていない場合は `--delay` の秒数内にフォーカスを移して再実行） |
+| **`frontend:`** | `frontend:wayland` なら Wayland ネイティブ (`waylandim`) 経由、`frontend:dbus` や `frontend:fcitx5-gtk` なら `GTK_IM_MODULE=fcitx` 経由 |
+| **`program:`** | アプリ名 / Wayland `app_id`（例: `com.mitchellh.ghostty`）。ここが空の場合は Meltype のアプリ別設定 (`AppRules`) が一致しない |
+| **`cap:`** | 入力欄の属性ビットフラグ（16 進数）。`100000072` のように `0x100000000` ビットが立っていればターミナル (`CapabilityFlag::Terminal`) として認識されている（一般アプリは `80072` 等） |
+
+> **Wayland 環境での注意**: KDE Plasma の仮想キーボードで `Fcitx 5 Wayland Launcher` を選んでいても、`~/.config/fish/config.fish` 等に `GTK_IM_MODULE=fcitx` が残っていると `frontend:wayland` にならず `fcitx5-gtk` 経由になります。`-d` 出力の `IM 環境変数の定義元候補` を確認し、不要な `GTK_IM_MODULE` / `QT_IM_MODULE` を外して再ログインしてください。
+
 ### 6. 詳細ログ出力（デバッグ）
 
 `-v` または `--verbose` を付けると、API リクエスト・ダウンロード URL・`curl` の詳細・生成した `PKGBUILD` などを出力します（エラー時は調査用に一時作業ディレクトリを保持します）。
-
-```fish
-./install-meltype.fish -v --force 1.8.0-pre.3
-```
-
-### 5. 詳細ログ出力（デバッグ）
-
-`-v` または `--verbose` を付けると、API 照会・`curl` 通信の詳細・生成した `PKGBUILD` を表示し、エラー発生時は調査用に一時作業ディレクトリを保持します。
 
 ```fish
 ./install-meltype.fish -v --force 1.8.0-pre.3

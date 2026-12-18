@@ -210,14 +210,28 @@ if fail_on_error and status >= 400:
 sys.exit(0)
 """
 
-# pgrep / fcitx5-remote モック: テスト環境で実 Fcitx5 プロセスへ影響させないためのダミー
+# pgrep / fcitx5-remote / dbus-send モック: テスト環境で実 Fcitx5 プロセスへ影響させないためのダミー
 MOCK_PGREP = """#!/usr/bin/env python3
 import os, sys
 
 args = " ".join(sys.argv[1:])
+fcitx_out = os.environ.get("MOCK_PGREP_FCITX5", "")
+if fcitx_out and "fcitx5" in args:
+    print(fcitx_out)
+    sys.exit(0)
 zenzai_out = os.environ.get("MOCK_PGREP_ZENZAI", "")
 if zenzai_out and "llama-server" in args:
     print(zenzai_out)
+    sys.exit(0)
+sys.exit(1)
+"""
+
+MOCK_DBUS_SEND = """#!/usr/bin/env python3
+import os, sys
+
+out = os.environ.get("MOCK_DBUS_DEBUGINFO", "")
+if out:
+    print(out)
     sys.exit(0)
 sys.exit(1)
 """
@@ -298,6 +312,7 @@ class InstallMeltypeTest(unittest.TestCase):
         self._write_mock("curl", MOCK_CURL)
         self._write_mock("pgrep", MOCK_PGREP)
         self._write_mock("fcitx5-remote", MOCK_FCITX5_REMOTE)
+        self._write_mock("dbus-send", MOCK_DBUS_SEND)
 
     def tearDown(self):
         for d in self.preserved_workdirs:
@@ -774,6 +789,42 @@ class InstallMeltypeTest(unittest.TestCase):
         self.assertIn("sk-live-secret-12345", proc_raw.stdout)
         self.assertIn("10.0.0.15", proc_raw.stdout)
         self.assertIn("my-llama-secret", proc_raw.stdout)
+
+    def test_doctor_wayland_gtk_im_module_warning_and_dbus_debuginfo(self):
+        """Wayland + GTK_IM_MODULE=fcitx 時の警告・kwinrc・環境変数定義元の検出、および fcitx5 DebugInfo 出力を検証する"""
+        sys_root = self.tmp_dir / "sysroot_wayland"
+        (sys_root / "etc").mkdir(parents=True)
+        (sys_root / "etc" / "environment").write_text("GTK_IM_MODULE=fcitx\nQT_IM_MODULE=fcitx\n", encoding="utf-8")
+
+        fake_home = self.tmp_dir / "home_wl"
+        cfg_dir = fake_home / ".config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "kwinrc").write_text(
+            "[Wayland]\nInputMethod[$e]=/usr/share/applications/fcitx5-wayland-launcher.desktop\n",
+            encoding="utf-8",
+        )
+
+        proc = self._run_script(
+            ["-d", "--delay", "0"],
+            installed_ver="1.8.0pre.3",
+            extra_env={
+                "MELTYPE_SYS_ROOT": str(sys_root),
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(cfg_dir),
+                "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+                "XDG_SESSION_TYPE": "wayland",
+                "GTK_IM_MODULE": "fcitx",
+                "MOCK_PGREP_FCITX5": "2222 /usr/bin/fcitx5",
+                "MOCK_DBUS_DEBUGINFO": "Group [1] has 1 InputContext(s)\n  IC [abc] program: frontend:fcitx5-gtk",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("KDE VirtualKeyboard : InputMethod[$e]=/usr/share/applications/fcitx5-wayland-launcher.desktop", proc.stdout)
+        self.assertIn("[警告] Wayland セッションで GTK_IM_MODULE=fcitx が設定されています。", proc.stdout)
+        self.assertIn("GTK_IM_MODULE=wayland ghostty", proc.stdout)
+        self.assertIn("/etc/environment:1: GTK_IM_MODULE=fcitx", proc.stdout)
+        self.assertIn("fcitx5 DebugInfo  :", proc.stdout)
+        self.assertIn("IC [abc] program: frontend:fcitx5-gtk", proc.stdout)
 
 
 if __name__ == "__main__":

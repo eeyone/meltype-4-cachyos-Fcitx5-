@@ -76,6 +76,9 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 # AppRules を特定のアプリ名で絞り込んで表示（カンマ区切り・複数指定可）
 ./install-meltype.fish -d -a ghostty,alacritty
 
+# 3 秒待機してから実行（別アプリへフォーカスを移して fcitx5 DebugInfo の program:/frontend を取得）
+./install-meltype.fish -d --delay 3 -a ghostty
+
 # fcitx5/config・AppRules 全件・pacman 管理ファイル全一覧も含めて表示（マスクは維持）
 ./install-meltype.fish -d -v
 

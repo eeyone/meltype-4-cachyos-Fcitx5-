@@ -4,6 +4,7 @@ set -l FORCE false
 set -l SHOW_STATUS false
 set -l SHOW_DOCTOR false
 set -g MASK_SENSITIVE true
+set -g DOCTOR_DELAY 0
 set -g APP_FILTERS
 set -g VERBOSE false
 set -l TARGET_VER ""
@@ -26,6 +27,7 @@ function show_usage
     echo "  -s, --status      インストール済みバージョンと GitHub リリース状況を表示"
     echo "  -d, --doctor      設置ファイル・設定値・バグ報告用の環境情報を一括表示（既定で機密情報をマスク）"
     echo "  -a, --app <名前>  -d 実行時に AppRules を指定アプリ名で絞り込み（カンマ区切り・複数指定可）"
+    echo "  --delay <秒>      -d 実行前に指定秒数待機（別アプリへフォーカス移動して fcitx5 DebugInfo を取得する用途）"
     echo "  --no-mask         -d 実行時のマスク（ホームディレクトリ・認証情報・プライベートIP等）を解除"
     echo "  -f, --force       同じバージョンやダウングレードでも強制的に再インストール"
     echo "  -v, --verbose     詳細なデバッグログを表示（エラー時は作業ディレクトリも保持）"
@@ -250,6 +252,83 @@ function show_bug_report_info --argument-names current_ver
     printf "  %-20s: %s\n" "XMODIFIERS" (test -n "$XMODIFIERS"; and echo "$XMODIFIERS"; or echo "(未設定)")
     printf "  %-20s: %s\n" "SDL_IM_MODULE" (test -n "$SDL_IM_MODULE"; and echo "$SDL_IM_MODULE"; or echo "(未設定)")
     printf "  %-20s: %s\n" "GLFW_IM_MODULE" (test -n "$GLFW_IM_MODULE"; and echo "$GLFW_IM_MODULE"; or echo "(未設定)")
+
+    # Wayland / GTK_IM_MODULE 競合チェック & 設定元ファイル探索
+    python3 -c '
+import glob, os, re, sys
+from pathlib import Path
+
+sys_root, config_base, home_dir, session_type, gtk_im = sys.argv[1:6]
+
+def join_root(rel_abs):
+    if not sys_root:
+        return Path(rel_abs)
+    return Path(sys_root) / rel_abs.lstrip("/")
+
+# KDE Plasma の仮想キーボード設定 (kwinrc [Wayland] InputMethod) を確認
+kwinrc = Path(config_base) / "kwinrc"
+if kwinrc.is_file():
+    try:
+        in_wayland = False
+        im_val = None
+        for line in kwinrc.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_wayland = (s == "[Wayland]")
+            elif in_wayland and s.startswith("InputMethod"):
+                im_val = s
+                break
+        if im_val:
+            print(f"  KDE VirtualKeyboard : {im_val}")
+    except OSError:
+        pass
+
+# Wayland セッションで GTK_IM_MODULE=fcitx が残っている場合の警告
+if session_type.lower() == "wayland" and gtk_im.lower() in ("fcitx", "fcitx5"):
+    print("  [警告] Wayland セッションで GTK_IM_MODULE=" + gtk_im + " が設定されています。")
+    print("         KDE 仮想キーボードで Fcitx 5 Wayland を選んでいても、GTK4 アプリ (Ghostty 等) は")
+    print("         Wayland ネイティブ (waylandim) ではなく fcitx5-gtk 経由になります (fcitx/fcitx5-gtk#50)。")
+    print("         確認/回避: GTK_IM_MODULE=wayland ghostty で起動するか、下の定義元から GTK_IM_MODULE を削除してください。")
+
+# GTK_IM_MODULE / QT_IM_MODULE の定義元ファイルを探索
+candidate_globs = [
+    str(join_root("/etc/environment")),
+    str(join_root("/etc/environment.d/*.conf")),
+    str(join_root("/etc/profile")),
+    str(join_root("/etc/profile.d/*.sh")),
+    str(Path(config_base) / "environment.d" / "*.conf"),
+    str(Path(config_base) / "fish" / "config.fish"),
+    str(Path(config_base) / "fish" / "conf.d" / "*.fish"),
+]
+if home_dir:
+    for rc in (".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".pam_environment"):
+        candidate_globs.append(str(Path(home_dir) / rc))
+
+im_pattern = re.compile(r"^\s*(?:export\s+|set\s+(?:-[a-zA-Z]+\s+)*)?(GTK_IM_MODULE|QT_IM_MODULE)\b")
+hits = []
+seen = set()
+for g in candidate_globs:
+    for fpath in sorted(glob.glob(g)):
+        p = Path(fpath)
+        if not p.is_file() or str(p) in seen:
+            continue
+        seen.add(str(p))
+        try:
+            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if im_pattern.search(stripped):
+                    display_path = str(p)[len(sys_root):] if (sys_root and str(p).startswith(sys_root)) else str(p)
+                    hits.append(f"{display_path}:{lineno}: {stripped}")
+        except OSError:
+            pass
+
+if hits:
+    print("  IM 環境変数の定義元候補:")
+    for h in hits:
+        print(f"    - {h}")
+' "$SYS_ROOT" "$CONFIG_BASE" "$HOME" "$XDG_SESSION_TYPE" "$GTK_IM_MODULE"
     echo ""
 
     echo "### 2. パッケージ情報"
@@ -273,6 +352,17 @@ function show_bug_report_info --argument-names current_ver
                 echo "  fcitx5-remote -n  : $CUR_IM"
             else
                 echo "  fcitx5-remote -n  : 応答なし"
+            end
+        end
+        if type -q dbus-send
+            set -l DBUS_DEBUG (dbus-send --session --print-reply --dest=org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1.DebugInfo 2>/dev/null)
+            if test $status -eq 0 -a (count $DBUS_DEBUG) -gt 0
+                echo "  fcitx5 DebugInfo  :"
+                for line in $DBUS_DEBUG
+                    echo "    $line"
+                end
+            else
+                echo "  fcitx5 DebugInfo  : (取得不可)"
             end
         end
     else
@@ -563,10 +653,16 @@ end
 
 # 引数のパース（バージョン指定またはオプション）
 set -l EXPECT_APP false
+set -l EXPECT_DELAY false
 for arg in $argv
     if test "$EXPECT_APP" = true
         set -a APP_FILTERS "$arg"
         set EXPECT_APP false
+        continue
+    end
+    if test "$EXPECT_DELAY" = true
+        set DOCTOR_DELAY "$arg"
+        set EXPECT_DELAY false
         continue
     end
     switch $arg
@@ -582,6 +678,10 @@ for arg in $argv
             set EXPECT_APP true
         case '--app=*'
             set -a APP_FILTERS (string replace -r '^--app=' '' -- $arg)
+        case --delay
+            set EXPECT_DELAY true
+        case '--delay=*'
+            set DOCTOR_DELAY (string replace -r '^--delay=' '' -- $arg)
         case -f --force
             set FORCE true
         case -v --verbose
@@ -604,7 +704,18 @@ if test "$EXPECT_APP" = true
     exit 1
 end
 
-log_debug "FORCE=$FORCE SHOW_STATUS=$SHOW_STATUS SHOW_DOCTOR=$SHOW_DOCTOR MASK_SENSITIVE=$MASK_SENSITIVE APP_FILTERS='$APP_FILTERS' VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
+if test "$EXPECT_DELAY" = true
+    echo "エラー: --delay には待機秒数（0 以上の整数）を指定してください。" >&2
+    show_usage >&2
+    exit 1
+end
+
+if not string match -qr '^[0-9]+$' -- "$DOCTOR_DELAY"
+    echo "エラー: --delay は 0 以上の整数で指定してください: $DOCTOR_DELAY" >&2
+    exit 1
+end
+
+log_debug "FORCE=$FORCE SHOW_STATUS=$SHOW_STATUS SHOW_DOCTOR=$SHOW_DOCTOR MASK_SENSITIVE=$MASK_SENSITIVE DOCTOR_DELAY=$DOCTOR_DELAY APP_FILTERS='$APP_FILTERS' VERBOSE=$VERBOSE TARGET_VER='$TARGET_VER' SCRIPT_DIR='$SCRIPT_DIR'"
 
 # 1. 現在インストールされているバージョンを確認
 set -l CURRENT_VER ""
@@ -616,6 +727,10 @@ else
 end
 
 if test "$SHOW_DOCTOR" = true
+    if test "$DOCTOR_DELAY" -gt 0
+        echo "==> $DOCTOR_DELAY 秒後に診断を実行します（対象アプリへフォーカスを移してください）..." >&2
+        sleep $DOCTOR_DELAY
+    end
     if test "$MASK_SENSITIVE" = true
         show_bug_report_info "$CURRENT_VER" | redact_report_stream
         exit $pipestatus[1]

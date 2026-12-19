@@ -371,13 +371,17 @@ class InstallMeltypeTest(unittest.TestCase):
     # --- 1. 構文チェック・CLI オプション ---
 
     def test_fish_syntax_is_valid(self):
-        """fish -n でスクリプトに構文エラーがないことを検証する"""
-        proc = subprocess.run(
-            ["fish", "-n", str(SCRIPT_PATH)],
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        """install-meltype.fish および lib/*.fish の構文エラー・lib/py/*.py のコンパイルエラーがないことを検証する"""
+        fish_files = [SCRIPT_PATH, *sorted((REPO_ROOT / "lib").glob("*.fish"))]
+        for f in fish_files:
+            proc = subprocess.run(["fish", "-n", str(f)], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, msg=f"{f}: {proc.stderr}")
+
+        py_files = sorted((REPO_ROOT / "lib" / "py").glob("*.py"))
+        self.assertGreater(len(py_files), 0)
+        for f in py_files:
+            proc = subprocess.run(["python3", "-m", "py_compile", str(f)], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, msg=f"{f}: {proc.stderr}")
 
     def test_help_option(self):
         """--help 指定時に使い方と各オプションを表示し、外部コマンドを実行せず正常終了することを検証する"""

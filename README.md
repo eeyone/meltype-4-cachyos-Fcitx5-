@@ -16,7 +16,14 @@ Meltype（Fcitx5 向け日本語入力エンジン）の公式 GitHub リリー�
 
 | ファイル | 役割 |
 | :--- | :--- |
-| `install-meltype.fish` | 最新バージョンの確認・ダウンロード・ビルド・インストール・残骸掃除・Fcitx5 反映までを全自動で行う Fish スクリプト |
+| `install-meltype.fish` | エントリーポイント（引数パースと各機能モジュールの呼び出し） |
+| `lib/common.fish` | 共通ヘルパー（ログ出力・ヘルプ・導入バージョン取得・`pkgver` 正規化） |
+| `lib/release.fish` | GitHub Releases 照会（`-s` / `--status`、最新タグ取得、`.deb` アセット解決） |
+| `lib/doctor.fish` | 環境・インストール診断レポート（`-d` / `--doctor`）とマスク適用 |
+| `lib/install.fish` | ダウンロード・`PKGBUILD` 生成・`makepkg`・`pacman -U`・旧ファイル掃除 |
+| `lib/py/parse_release.py` | GitHub Releases API の JSON 解析・一覧整形ヘルパー |
+| `lib/py/doctor_check.py` | Wayland/IM 環境チェック・ファイル設置確認・`config.json` (`AppRules`) 解析 |
+| `lib/py/redact.py` | GitHub 投稿用の機密情報マスク処理（`$HOME`・認証情報・プライベート IP 等） |
 | `PKGBUILD` | 手動ビルドや AUR 向け、または参考用の PKGBUILD テンプレート |
 | `tests/test_install_meltype.py` | 外部コマンドをモック化して `install-meltype.fish` の全フローを安全に検証する自動テストスイート |
 | `README.md` | 本ドキュメント |
